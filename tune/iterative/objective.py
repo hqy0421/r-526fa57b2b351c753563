@@ -11,9 +11,19 @@ from tune.concepts.flow import Monitor, Trial, TrialDecision, TrialJudge, TrialR
 
 
 class IterativeObjectiveFunc:
-    def __init__(self):
+    """The objective function for iterative problems.
+
+    :param no_progress_patience: the max number of consecutive iterations that
+      consume no valid resource (``cost <= 0``) to tolerate in
+      :meth:`~.run_single_rung` before ending the rung, defaults to 1. It
+      prevents a rung from looping forever (and occupying the worker slot)
+      when iterations keep reporting no cost.
+    """
+
+    def __init__(self, no_progress_patience: int = 1):
         self._rung = 0
         self._current_trial: Optional[Trial] = None
+        self._no_progress_patience = no_progress_patience
 
     def copy(self) -> "IterativeObjectiveFunc":  # pragma: no cover
         raise NotImplementedError
@@ -26,6 +36,13 @@ class IterativeObjectiveFunc:
     @property
     def rung(self) -> int:
         return self._rung
+
+    @property
+    def no_progress_patience(self) -> int:
+        """The max number of consecutive iterations consuming no valid
+        resource (``cost <= 0``) to tolerate before ending the current rung
+        """
+        return self._no_progress_patience
 
     def generate_sort_metric(self, value: float) -> float:
         return value
@@ -47,11 +64,23 @@ class IterativeObjectiveFunc:
 
     def run_single_rung(self, budget: float) -> TrialReport:
         used = 0.0
+        no_progress = 0
         while True:
             current_report = self.run_single_iteration()
             used += current_report.cost
-            if used >= budget:
+            if not current_report.is_valid or used >= budget:
+                # an invalid observation ends the rung immediately so that
+                # the trial can be terminated instead of consuming more
+                # resources on a diverged run
                 return current_report.with_cost(used)
+            if current_report.cost <= 0:
+                no_progress += 1
+                if no_progress >= self.no_progress_patience:
+                    # the rung can't make any progress, end it instead of
+                    # looping forever and occupying the worker slot
+                    return current_report.with_cost(used)
+            else:
+                no_progress = 0
 
     def run(
         self,

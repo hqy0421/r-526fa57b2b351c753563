@@ -7,10 +7,16 @@ TUNE_DATASET_TRIALS = TUNE_PREFIX + "trials__"
 TUNE_REPORT_ID = TUNE_PREFIX + "trail_id__"
 TUNE_REPORT_METRIC = TUNE_PREFIX + "metric__"
 TUNE_REPORT = TUNE_PREFIX + "report__"
+TUNE_REPORT_VALID = TUNE_PREFIX + "valid__"
 
 TUNE_REPORT_ADD_SCHEMA = (
-    f"{TUNE_REPORT_ID}:str,{TUNE_REPORT_METRIC}:double,{TUNE_REPORT}:str"
+    f"{TUNE_REPORT_ID}:str,{TUNE_REPORT_METRIC}:double,"
+    f"{TUNE_REPORT}:str,{TUNE_REPORT_VALID}:bool"
 )
+
+# The unified terminal reason of a trial that is terminated because of
+# an invalid observation (a report with a non-finite metric)
+TUNE_INVALID_REPORT_REASON = "invalid report"
 
 TUNE_DATASET_DF_DEFAULT_NAME = TUNE_PREFIX + "_df_"
 TUNE_DATASET_VALIDATION_DF_DEFAULT_NAME = TUNE_DATASET_DF_DEFAULT_NAME + "_validation_"

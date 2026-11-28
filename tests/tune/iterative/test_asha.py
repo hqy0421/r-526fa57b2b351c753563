@@ -4,10 +4,16 @@ from typing import Any, Dict, Iterable
 from fugue import FugueWorkflow
 
 from tune import optimize_by_continuous_asha
+from tune._utils import from_base64
 from tune.concepts.dataset import TuneDatasetBuilder
 from tune.concepts.flow import Monitor, Trial, TrialReport
 from tune.concepts.space import Grid, Space
-from tune.constants import TUNE_REPORT_METRIC
+from tune.constants import (
+    TUNE_INVALID_REPORT_REASON,
+    TUNE_REPORT,
+    TUNE_REPORT_METRIC,
+    TUNE_REPORT_VALID,
+)
 from tune.iterative.asha import ASHAJudge, RungHeap
 from tune.iterative.objective import IterativeObjectiveFunc
 
@@ -43,6 +49,83 @@ def test_rung_heap():
 
 
 # TODO: test multiple partitions
+
+
+def test_rung_heap_invalid():
+    h = RungHeap(1)
+    # invalid observations can't occupy the only promotion slot
+    assert not h.push(rp("a", float("nan")))
+    assert not h.push(rp("b", float("inf")))
+    assert 0 == len(h)
+    assert [] == h.bests
+    assert not h.full
+    # the slot is still available for valid reports
+    assert h.push(rp("c", 0.5))
+    assert 1 == len(h)
+    assert h.full
+    assert "c" in h
+    assert 0.5 == h.best
+    # invalid reports can't replace a confirmed score of the same trial
+    assert not h.push(rp("c", float("nan")))
+    assert 0.5 == h.best
+    assert 1 == len(h)
+
+
+def test_asha_judge_invalid_report():
+    j = ASHAJudge(schedule=[(1.0, 2), (2.0, 1)])
+    d = j.judge(rp("a", 0.5, 0))
+    assert 2.0 == d.budget
+    # an invalid observation terminates only this trial
+    d = j.judge(rp("b", float("nan"), 0))
+    assert d.should_stop
+    assert not d.should_checkpoint
+    assert TUNE_INVALID_REPORT_REASON == d.reason
+    # the invalid report doesn't fill the rung, other trials in the
+    # same group continue as planned
+    d = j.judge(rp("c", 0.6, 0))
+    assert 2.0 == d.budget
+    d = j.judge(rp("a", 0.4, 1))
+    assert d.should_stop
+    assert d.should_checkpoint
+    assert "last" == d.reason
+
+
+def test_asha_judge_invalid_report_at_last_rung():
+    j = ASHAJudge(schedule=[(1.0, 1), (2.0, 1)])
+    d = j.judge(rp("a", 0.5, 0))
+    assert 2.0 == d.budget
+    d = j.judge(rp("a", float("nan"), 1))
+    assert d.should_stop
+    assert not d.should_checkpoint
+    assert TUNE_INVALID_REPORT_REASON == d.reason
+    # the last rung heap is not filled by the invalid report, so the
+    # study still accepts new trials
+    d = j.judge(rp("b", 0.4, 0))
+    assert 2.0 == d.budget
+
+
+def test_asha_judge_invalid_report_monitor():
+    class MM(Monitor):
+        def __init__(self):
+            self.reports = []
+            self.decisions = []
+
+        def on_report(self, report: TrialReport) -> None:
+            self.reports.append(report)
+
+        def on_judge(self, decision) -> None:
+            self.decisions.append(decision)
+
+    m = MM()
+    j = ASHAJudge(schedule=[(1.0, 1), (2.0, 1)], monitor=m)
+    j.judge(rp("a", 0.5, 0))
+    j.judge(rp("a", float("nan"), 1))
+    # the confirmed earlier score is still available for troubleshooting
+    assert 2 == len(m.reports)
+    assert 0.5 == m.reports[0].metric
+    assert not m.reports[1].is_valid
+    # the trial carries an identifiable terminal reason
+    assert TUNE_INVALID_REPORT_REASON == m.decisions[-1].reason
 
 
 def test_asha_judge_simple_happy_path():
@@ -166,6 +249,41 @@ def test_run_asha(tmpdir):
     dag.run()
 
 
+def test_run_asha_with_invalid(tmpdir):
+    def assert_valid(df: Iterable[Dict[str, Any]]) -> None:
+        n = 0
+        for row in df:
+            # failed records are not exported as candidates
+            assert row[TUNE_REPORT_VALID]
+            assert math.isfinite(row[TUNE_REPORT_METRIC])
+            report = from_base64(row[TUNE_REPORT])
+            assert 1 != report.trial.params.simple_value["a"]
+            n += 1
+        assert 3 == n
+
+    def assert_invalid(df: Iterable[Dict[str, Any]]) -> None:
+        rows = list(df)
+        # the failed trial is kept separately for troubleshooting
+        assert 1 == len(rows)
+        assert not rows[0][TUNE_REPORT_VALID]
+        report = from_base64(rows[0][TUNE_REPORT])
+        assert 1 == report.trial.params.simple_value["a"]
+        assert not report.is_valid
+
+    space = Space(a=Grid(0, 1, 2, 3))
+    dag = FugueWorkflow()
+    dataset = TuneDatasetBuilder(space, str(tmpdir)).build(dag, shuffle=False)
+    res = optimize_by_continuous_asha(
+        FNan(),
+        dataset,
+        plan=[[1.0, 4], [1.0, 4], [1.0, 4]],
+        checkpoint_path=str(tmpdir),
+    )
+    res.result().output(assert_valid)
+    res.invalid_result.output(assert_invalid)
+    dag.run()
+
+
 def rp(tid, metric, rung=0, keys=[]):
     t = Trial(tid, {}, keys=keys)
     return TrialReport(t, metric=metric, rung=rung)
@@ -198,3 +316,34 @@ class F(IterativeObjectiveFunc):
 
     def copy(self):
         return F()
+
+
+class FNan(IterativeObjectiveFunc):
+    """The trial with ``a == 1`` diverges (NaN) on the second rung"""
+
+    def __init__(self):
+        super().__init__()
+        self._it = 0
+        self._all = [
+            [9, 3, 1],
+            [8, float("nan"), 5],
+            [8, 5, 4],
+            [7, 4, 3],
+        ]
+
+    def save_checkpoint(self, fs):
+        with fs.open("x", "w") as f:
+            f.write(str(self._it))
+
+    def load_checkpoint(self, fs):
+        with fs.open("x", "r") as f:
+            self._it = int(f.read())
+
+    def run_single_iteration(self):
+        trial = self.current_trial
+        metric = self._all[trial.params.simple_value["a"]][self._it]
+        self._it += 1
+        return TrialReport(trial, metric=metric)
+
+    def copy(self):
+        return FNan()

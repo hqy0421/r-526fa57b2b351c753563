@@ -11,6 +11,7 @@ from tune.concepts.flow import (
     TrialReportLogger,
 )
 from tune.concepts.space import Rand, TuningParametersTemplate
+from tune.constants import TUNE_REPORT_VALID
 import cloudpickle
 
 
@@ -111,6 +112,29 @@ def test_trial_report():
     td = trial.with_dfs({"a": pd.DataFrame})
     report = TrialReport(td, metric=np.float64(0.1))
     assert 0 == len(report.trial.dfs)
+
+
+def test_trial_report_validity():
+    trial = Trial("abc", {"a": 1})
+    assert TrialReport(trial, metric=0.5).is_valid
+    assert not TrialReport(trial, metric=float("nan")).is_valid
+    assert not TrialReport(trial, metric=float("inf")).is_valid
+    assert not TrialReport(trial, metric=float("-inf")).is_valid
+    # non-finite sort_metric also makes the report invalid
+    assert not TrialReport(trial, metric=0.5, sort_metric=float("nan")).is_valid
+    assert not TrialReport(trial, metric=0.5, sort_metric=float("inf")).is_valid
+
+    # validity survives serialization
+    report = cloudpickle.loads(
+        cloudpickle.dumps(TrialReport(trial, metric=float("nan")))
+    )
+    assert not report.is_valid
+
+    # fill_dict marks the validity of the observation
+    assert TrialReport(trial, metric=0.5).fill_dict({})[TUNE_REPORT_VALID]
+    assert not TrialReport(trial, metric=float("nan")).fill_dict({})[
+        TUNE_REPORT_VALID
+    ]
 
 
 def test_trial_report_heap():

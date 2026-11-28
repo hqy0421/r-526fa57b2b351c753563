@@ -66,6 +66,39 @@ class M(Monitor):
         return self._reports.append(report)
 
 
+class NaNF(IterativeObjectiveFunc):
+    """Generates a NaN metric on the second iteration of every rung"""
+
+    def __init__(self):
+        super().__init__()
+        self.n_iterations = 0
+
+    def copy(self) -> "NaNF":
+        return NaNF()
+
+    def run_single_iteration(self) -> TrialReport:
+        self.n_iterations += 1
+        metric = float("nan") if self.n_iterations == 2 else 1.0
+        return TrialReport(self.current_trial, metric=metric)
+
+
+class ZeroCostF(IterativeObjectiveFunc):
+    """Generates reports with the given costs cyclically"""
+
+    def __init__(self, costs, no_progress_patience=1):
+        super().__init__(no_progress_patience=no_progress_patience)
+        self._costs = costs
+        self.n_iterations = 0
+
+    def copy(self) -> "ZeroCostF":
+        return ZeroCostF(self._costs)
+
+    def run_single_iteration(self) -> TrialReport:
+        cost = self._costs[self.n_iterations % len(self._costs)]
+        self.n_iterations += 1
+        return TrialReport(self.current_trial, metric=1.0, cost=cost)
+
+
 def test_objective_func(tmpdir):
     fs = DirFileSystem(str(tmpdir))
     j = J([3, 3, 2])
@@ -95,3 +128,44 @@ def test_validator():
             monitor=m,
         )
     assert 6 == len(m._reports)
+
+
+def test_run_single_rung_invalid(tmpdir):
+    # an invalid observation ends the rung immediately instead of
+    # consuming the entire budget
+    fs = DirFileSystem(str(tmpdir))
+    j = J([10, 10])
+    f = NaNF()
+    f.run(Trial("abc", {"a": 1}), judge=j, checkpoint_basedir_fs=fs)
+    assert 2 == f.n_iterations
+    assert 2.0 == j.report.cost
+    assert not j.report.is_valid
+
+
+def test_run_single_rung_no_progress(tmpdir):
+    fs = DirFileSystem(str(tmpdir))
+    j = J([10])
+
+    # normal case: iterations accumulate cost until the budget is met
+    f = ZeroCostF([1.0])
+    f.run(Trial("a", {"a": 1}), judge=j, checkpoint_basedir_fs=fs)
+    assert 10 == f.n_iterations
+    assert 10.0 == j.report.cost
+
+    # reports consuming no valid resource end the rung after
+    # `no_progress_patience` consecutive iterations (default 1)
+    f = ZeroCostF([0.0])
+    f.run(Trial("b", {"a": 1}), judge=j, checkpoint_basedir_fs=fs)
+    assert 1 == f.n_iterations
+    assert 0.0 == j.report.cost
+
+    # the patience is configurable
+    f = ZeroCostF([0.0], no_progress_patience=5)
+    f.run(Trial("c", {"a": 1}), judge=j, checkpoint_basedir_fs=fs)
+    assert 5 == f.n_iterations
+
+    # the counter resets when an iteration makes progress
+    f = ZeroCostF([0.0, 1.0, 0.0, 0.0], no_progress_patience=2)
+    f.run(Trial("d", {"a": 1}), judge=j, checkpoint_basedir_fs=fs)
+    assert 4 == f.n_iterations
+    assert 1.0 == j.report.cost

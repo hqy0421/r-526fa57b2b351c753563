@@ -16,12 +16,21 @@ from tune.constants import (
     TUNE_DATASET_DF_PREFIX,
     TUNE_DATASET_PARAMS_PREFIX,
     TUNE_DATASET_TRIALS,
+    TUNE_REPORT_ADD_SCHEMA,
+    TUNE_REPORT_ID,
+    TUNE_REPORT_METRIC,
+    TUNE_REPORT_VALID,
     TUNE_TEMP_PATH,
 )
-from tune.concepts.dataset import TuneDatasetBuilder, _to_trail_row, TuneDataset
+from tune.concepts.dataset import (
+    StudyResult,
+    TuneDatasetBuilder,
+    _to_trail_row,
+    TuneDataset,
+)
 from tune.concepts.space import Grid, Rand
 from tune.concepts.space.spaces import Space
-from tune.concepts.flow import Trial
+from tune.concepts.flow import Trial, TrialReport
 
 
 def test_builder(tmpdir):
@@ -108,6 +117,66 @@ def test_dataset(tmpdir):
     res = dag.run()
     assert 25 == len(res["a"].as_array()) + len(res["b"].as_array())
     assert len(res["b"].as_array()) < 10
+
+
+def test_study_result_invalid(tmpdir):
+    def make_row(tid, metric):
+        report = TrialReport(Trial(tid, {"a": 1}), metric=metric)
+        return report.fill_dict({"x": 1})
+
+    schema = "x:int," + TUNE_REPORT_ADD_SCHEMA
+
+    def to_df(dag, rows):
+        return dag.df(
+            ArrayDataFrame(
+                [[row[k] for k in fugue.Schema(schema).names] for row in rows], schema
+            )
+        )
+
+    dag = FugueWorkflow()
+    dataset = TuneDatasetBuilder(Space(a=Grid(0, 1)), str(tmpdir)).build(dag)
+    res = StudyResult(
+        dataset=dataset,
+        result=to_df(
+            dag,
+            [
+                make_row("t1", 0.5),
+                make_row("t2", float("nan")),
+                make_row("t3", 0.3),
+            ],
+        ),
+    )
+    other = StudyResult(
+        dataset=dataset,
+        result=to_df(dag, [make_row("t1", 0.4), make_row("t4", float("inf"))]),
+    )
+    res.union_with(other)
+
+    def assert_valid(df: DataFrame) -> None:
+        rows = df.as_dicts()
+        # invalid observations are not exported as candidates
+        assert 2 == len(rows)
+        assert all(row[TUNE_REPORT_VALID] for row in rows)
+        assert {"t1": 0.4, "t3": 0.3} == {
+            row[TUNE_REPORT_ID]: row[TUNE_REPORT_METRIC] for row in rows
+        }
+
+    def assert_invalid(df: DataFrame) -> None:
+        rows = df.as_dicts()
+        # invalid observations are kept separately for troubleshooting
+        assert 2 == len(rows)
+        assert not any(row[TUNE_REPORT_VALID] for row in rows)
+        assert {"t2", "t4"} == {row[TUNE_REPORT_ID] for row in rows}
+
+    def assert_next(df: DataFrame) -> None:
+        # failed records are not exported to the next tuning step
+        assert 2 == df.count()
+        assert ["x"] == df.schema.names
+
+    res.result().output(assert_valid)
+    res.invalid_result.output(assert_invalid)
+    res.next_tune_dataset().data.output(assert_next)
+    dag.run()
 
 
 def test_to_trial_row():

@@ -9,6 +9,7 @@ from tune.concepts.flow import (
     TrialReport,
     TrialReportHeap,
 )
+from tune.constants import TUNE_INVALID_REPORT_REASON
 
 
 class RungHeap:
@@ -50,6 +51,10 @@ class RungHeap:
 
     def push(self, report: TrialReport) -> bool:
         with self._lock:
+            if not report.is_valid:
+                # invalid observations (non-finite scores) never participate
+                # in promotion ranking, so they can't occupy any slot
+                return False
             if len(self) == 0:
                 best = report.sort_metric
             else:
@@ -94,6 +99,19 @@ class _PerTrial:
         return False, ", ".join(reasons)
 
     def judge(self, report: TrialReport) -> TrialDecision:
+        if not report.is_valid:
+            # an invalid observation terminates only this trial with an
+            # identifiable reason. It is not pushed to any rung heap and
+            # not checkpointed, so the confirmed earlier scores (in the
+            # history, the rung heaps and the checkpoints) remain for
+            # troubleshooting, and other trials are not affected
+            self._active = False
+            return TrialDecision(
+                report,
+                budget=0,
+                should_checkpoint=False,
+                reason=TUNE_INVALID_REPORT_REASON,
+            )
         if report.rung >= len(self._parent._parent.schedule) - 1:
             self._history.append(report)
             self._parent._rungs[report.rung].push(report)

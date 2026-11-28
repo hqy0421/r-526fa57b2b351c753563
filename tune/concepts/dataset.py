@@ -31,6 +31,7 @@ from tune.constants import (
     TUNE_REPORT,
     TUNE_REPORT_ID,
     TUNE_REPORT_METRIC,
+    TUNE_REPORT_VALID,
     TUNE_TEMP_PATH,
 )
 from tune.exceptions import TuneCompileError
@@ -320,12 +321,27 @@ class StudyResult:
 
     def __init__(self, dataset: TuneDataset, result: WorkflowDataFrame):
         self._dataset = dataset
+        # invalid observations (non-finite metrics) never become candidates,
+        # they are kept separately only for troubleshooting
+        self._invalid_result = result.transform(
+            _filter_report_rows, schema="*", params=dict(valid=False)
+        ).persist()
         self._result = (
-            result.persist()
+            result.transform(_filter_report_rows, schema="*", params=dict(valid=True))
+            .persist()
             .partition_by(TUNE_REPORT_ID, presort=TUNE_REPORT_METRIC)
             .take(1)
             .persist()
         )
+
+    @property
+    def invalid_result(self) -> WorkflowDataFrame:
+        """The invalid observations (e.g. reports with non-finite metrics)
+        of the study. They are kept only for troubleshooting and will never
+        be exported as tuning candidates by :meth:`.result` or
+        :meth:`.next_tune_dataset`
+        """
+        return self._invalid_result
 
     def result(self, best_n: int = 0) -> WorkflowDataFrame:
         """Get the top n results sorted by |SortMetric|
@@ -351,7 +367,8 @@ class StudyResult:
         :return: a new dataset for tuning
         """
         data = self.result(best_n).drop(
-            [TUNE_REPORT_ID, TUNE_REPORT_METRIC, TUNE_REPORT], if_exists=True
+            [TUNE_REPORT_ID, TUNE_REPORT_METRIC, TUNE_REPORT, TUNE_REPORT_VALID],
+            if_exists=True,
         )
         return TuneDataset(data, dfs=self._dataset.dfs, keys=self._dataset.keys)
 
@@ -372,6 +389,17 @@ class StudyResult:
             .take(1)
             .persist()
         )
+        self._invalid_result = self._invalid_result.union(
+            other._invalid_result
+        ).persist()
+
+
+def _filter_report_rows(
+    df: Iterable[Dict[str, Any]], valid: bool
+) -> Iterable[Dict[str, Any]]:
+    for row in df:
+        if bool(row[TUNE_REPORT_VALID]) == valid:
+            yield row
 
 
 def _to_trail_row(data: Dict[str, Any], metadata: Dict[str, Any]) -> Dict[str, Any]:

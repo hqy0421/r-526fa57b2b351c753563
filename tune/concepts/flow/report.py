@@ -1,4 +1,5 @@
 import heapq
+import math
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Set
 
@@ -7,7 +8,12 @@ from triad.utils.convert import to_datetime
 from tune._utils import to_base64
 from tune.concepts.flow.trial import Trial
 from tune.concepts.space.parameters import TuningParametersTemplate, to_template
-from tune.constants import TUNE_REPORT, TUNE_REPORT_ID, TUNE_REPORT_METRIC
+from tune.constants import (
+    TUNE_REPORT,
+    TUNE_REPORT_ID,
+    TUNE_REPORT_METRIC,
+    TUNE_REPORT_VALID,
+)
 
 
 class TrialReport:
@@ -156,6 +162,17 @@ class TrialReport:
         """The metadata from the objective output"""
         return self._metadata
 
+    @property
+    def is_valid(self) -> bool:
+        """Whether the report is a valid observation. A report is invalid
+        when :meth:`~.metric` or :meth:`~.sort_metric` is not finite (NaN or
+        infinite), which usually indicates numerical instability of the
+        objective. Invalid reports must not participate in any comparison or
+        promotion, and the trial producing them should be terminated with
+        ``TUNE_INVALID_REPORT_REASON`` as the reason.
+        """
+        return math.isfinite(self._metric) and math.isfinite(self._sort_metric)
+
     def with_cost(self, cost: float) -> "TrialReport":
         """Construct a new report object with the new ``cost``
 
@@ -226,6 +243,7 @@ class TrialReport:
         data[TUNE_REPORT_ID] = self.trial_id
         data[TUNE_REPORT_METRIC] = self.sort_metric
         data[TUNE_REPORT] = to_base64(self)
+        data[TUNE_REPORT_VALID] = self.is_valid
         return data
 
 
